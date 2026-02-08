@@ -1,43 +1,46 @@
 // File: src/breakpoint.hpp
 #pragma once
 #include <cstdint>
+#include <map>
 #include <string>
-#include <unordered_map>
-#include <vector>
 
 namespace dgpp {
 
+struct Breakpoint {
+  uint64_t addr = 0;
+  std::string spec;
+  bool enabled = false;     // logical "enabled" (user intent)
+  bool temporary = false;
+
+  // internal state
+  bool installed = false;   // whether INT3 is currently present in memory
+  uint8_t saved_byte = 0;   // original byte at addr (only valid if ever installed)
+  bool has_saved = false;
+};
+
 class BreakpointManager {
 public:
-  struct BP {
-    uint64_t addr = 0;
-    bool enabled = false;
-    bool temporary = false;
-    uint8_t saved_byte = 0;
-    std::string spec;
-  };
-
-  explicit BreakpointManager() = default;
-
-  bool has(uint64_t addr) const;
-  BP* get(uint64_t addr);
-  const std::unordered_map<uint64_t, BP>& all() const;
-
-  // Install/enable/disable
-  void add(pid_t pid, uint64_t addr, const std::string& spec, bool temporary=false);
+  void add(pid_t pid, uint64_t addr, const std::string& spec, bool temporary);
   void remove(pid_t pid, uint64_t addr);
-  void enable(pid_t pid, uint64_t addr);
-  void disable(pid_t pid, uint64_t addr);
 
-  // Called when stopped with SIGTRAP to fix RIP and handle bp stepping semantics.
-  // Returns true if a breakpoint was hit; hit_addr is set to bp address.
-  bool handle_sigtrap(pid_t pid, uint64_t& hit_addr);
+  Breakpoint* get(uint64_t addr);
+  const std::map<uint64_t, Breakpoint>& all() const { return bps_; }
 
-  // Utility for stepping over a breakpoint at current RIP if needed.
+  // Called when we receive SIGTRAP. If stop is due to our breakpoint,
+  // returns true and fills bp_addr with the breakpoint address.
+  bool handle_sigtrap(pid_t pid, uint64_t& bp_addr);
+
+  // If currently stopped *at* a breakpoint address, single-step the real instruction
+  // and re-install INT3 so "continue" works naturally.
   void step_over_if_at_breakpoint(pid_t pid);
 
 private:
-  std::unordered_map<uint64_t, BP> bps_;
+  std::map<uint64_t, Breakpoint> bps_;
+
+  void install(pid_t pid, Breakpoint& bp);
+  void uninstall(pid_t pid, Breakpoint& bp);
+
+  static uint64_t align8(uint64_t x) { return x & ~uint64_t(7); }
 };
 
 } // namespace dgpp

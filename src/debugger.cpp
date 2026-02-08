@@ -89,14 +89,54 @@ CommandResult Debugger::cmd_help() {
 CommandResult Debugger::cmd_launch(const std::vector<std::string>& argv) {
   if (argv.empty()) return make_error("launch", "usage: launch <prog> [args...]");
   try {
+    // Always reset per-launch state that depends on target image.
+    elf_.reset();
+    dwarf_.reset();
+    bpm_ = BreakpointManager{};
+
     pid_t pid = Ptrace::launch(argv);
     target_.pid = pid;
 
+    // At this point, many implementations stop the child BEFORE execve()
+    // (child still has the debugger's image). Do NOT read /proc/<pid>/exe yet.
+    // Instead, continue once and wait for the next stop which will typically
+    // occur at/after exec into the target program (dynamic linker trap, etc).
+    state_ = SessionState::Stopped;
+
+    try {
+      Ptrace::cont(target_.pid);
+      state_ = SessionState::Running;
+
+      StopEvent ev = Ptrace::wait(target_.pid);
+
+      if (ev.exited) {
+        state_ = SessionState::Exited;
+        JsonObj o;
+        o["event"] = jstr("exited");
+        o["pid"] = juint((uint64_t)target_.pid);
+        o["exit_code"] = jint(ev.exit_code);
+        return make_ok("launch", o);
+      }
+
+      if (ev.signaled) {
+        state_ = SessionState::Exited;
+        JsonObj o;
+        o["event"] = jstr("signaled");
+        o["pid"] = juint((uint64_t)target_.pid);
+        o["signal"] = jint(ev.term_sig);
+        return make_ok("launch", o);
+      }
+
+      // stopped (expected): now we should be in/after exec target image
+      state_ = SessionState::Stopped;
+    } catch (const std::exception& e) {
+      return make_error("launch", std::string("launch wait failed: ") + e.what());
+    }
+
+    // Now the child should have exec'd; refresh maps and load resolvers for the REAL target.
     std::string err;
     if (!refresh_target_maps(err)) return make_error("launch", err);
     if (!ensure_loaded_resolvers(err)) return make_error("launch", err);
-
-    state_ = SessionState::Stopped;
 
     JsonObj o;
     o["pid"] = juint((uint64_t)pid);
@@ -114,6 +154,11 @@ CommandResult Debugger::cmd_launch(const std::vector<std::string>& argv) {
 CommandResult Debugger::cmd_attach(pid_t pid) {
   if (pid <= 0) return make_error("attach", "usage: attach <pid>");
   try {
+    // Reset per-session resolver state.
+    elf_.reset();
+    dwarf_.reset();
+    bpm_ = BreakpointManager{};
+
     Ptrace::attach(pid);
     target_.pid = pid;
 
@@ -470,8 +515,6 @@ CommandResult Debugger::cmd_setreg(const std::string& name, const std::string& e
       return make_error("setreg", "expr: " + err);
     }
 
-    // IMPORTANT: some fields in user_regs_struct are "unsigned long long" on some distros
-    // (not uint64_t). So assign via a generic ref cast.
     auto set = [&](auto& ref) {
       using T = std::remove_reference_t<decltype(ref)>;
       ref = static_cast<T>(v);
@@ -589,7 +632,7 @@ SourceLocation Debugger::resolve_location(uint64_t rip) {
     }
   }
 
-  // file:line from DWARF (optional)
+  // file:line from DWARF
   if (dwarf_ && dwarf_->available()) {
     SourceLocation dl;
     if (dwarf_->addr_to_line(rip, target_.exe_base, target_.is_pie, dl)) {
